@@ -75,12 +75,12 @@ For client application examples, you can check this list :
 - Ping statistics
 - Audio targets (whisper, etc.)
 - Read ACL groups
+- Encrypted UDP audio with automatic TCP tunneling fallback
 
 ### What is missing:
 
 >  I don't need these features, so if you want one, open an issue and I will work on it.
 
-- UDP media. Currently it works only in TCP tunneling mode (the standard fallback of Mumble when UDP is not working)
 - Some server management features (user creation, editing ACLs, etc.)
 - Positioning is not managed, but it should be easy to add
 - Probably a lot of other small features
@@ -113,4 +113,13 @@ But we will try to make `pymumble` better.
 So I consider this fork (the [@Azlux](https://github.com/azlux/pymumble) one) the current live fork of `pymumble`.
 
 ## 该分支的更新
-该分支为适应cerulean aviation network 的使用而创建，主要为了增加mumble原生支持的udp传输功能，目前还未完成
+该分支为适应 cerulean aviation network 的使用而创建，已增加 Mumble 1.5+ 原生 UDP 音频传输支持。
+客户端会使用 CryptSetup 下发的 OCB-AES128 密钥发送加密 UDP Ping；收到回显后才切换语音到 UDP，
+UDP 不可用或超时则自动回退到 TCP tunnel，并持续探测以便恢复 UDP。UDP 音频和 Ping 使用
+`MumbleUDP.Audio`、`MumbleUDP.Ping` protobuf 格式。
+
+默认构造函数会启用 UDP 自动探测。需要强制使用 TCP tunnel 时传入 `udp=False`：
+
+```python
+mumble = Mumble('server.example.com', 'bot', udp=False)
+```

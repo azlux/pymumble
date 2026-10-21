@@ -286,7 +286,7 @@ def ocb_encrypt(aes: object,
     delta = xor(delta, S2(delta))
     tag = aes.encrypt(xor(delta, checksum))
 
-    return encrypted, tag
+    return encrypted[:len(plain)], tag
 
 
 def ocb_decrypt(aes: object,

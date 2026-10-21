@@ -3,6 +3,7 @@ import time
 from threading import Lock
 from collections import deque
 
+from . import opuscompat
 import opuslib
 
 from .constants import *

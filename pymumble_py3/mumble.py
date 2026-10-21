@@ -6,6 +6,7 @@ import select
 import socket
 import ssl
 import struct
+from google.protobuf.message import DecodeError
 
 from .errors import *
 from .constants import *
@@ -17,6 +18,8 @@ from . import callbacks
 from . import tools
 
 from . import mumble_pb2
+from . import MumbleUDP_pb2
+from .crypto import CryptStateOCB2, DecryptFailedException, EncryptFailedException
 
 
 def _wrap_socket(sock, keyfile=None, certfile=None, verify_mode=ssl.CERT_NONE, server_hostname=None):
@@ -40,7 +43,7 @@ class Mumble(threading.Thread):
     basically a thread
     """
 
-    def __init__(self, host, user, port=64738, password='', certfile=None, keyfile=None, reconnect=False, tokens=None, stereo=False, debug=False, client_type=0):
+    def __init__(self, host, user, port=64738, password='', certfile=None, keyfile=None, reconnect=False, tokens=None, stereo=False, debug=False, client_type=0, udp=True):
         """
         host=mumble server hostname or address
         port=mumble server port
@@ -53,8 +56,8 @@ class Mumble(threading.Thread):
         stereo=enable stereo transmission
         debug=if True, send debugging messages (lot of...) to the stdout
         client_type=if 1, flag connection as bot
+        udp=enable automatic encrypted UDP transport with TCP fallback
         """
-        # TODO: use UDP audio
         threading.Thread.__init__(self)
 
         if tokens is None:
@@ -85,6 +88,7 @@ class Mumble(threading.Thread):
         self.__opus_profile = PYMUMBLE_AUDIO_TYPE_OPUS_PROFILE
         self.stereo = stereo
         self.client_type = client_type
+        self.udp_enabled = udp
 
         if stereo:
             self.Log.debug("Working in STEREO mode.")
@@ -110,7 +114,12 @@ class Mumble(threading.Thread):
 
         self.connected = PYMUMBLE_CONN_STATE_NOT_CONNECTED
         self.control_socket = None
-        self.media_socket = None  # Not implemented - for UDP media
+        self.media_socket = None
+        self.crypt_state = None
+        self.udp_last_received = None
+        self.udp_last_resync = time.monotonic()
+        self.udp_pending_pings = {}
+        self.udp_ping_stats = {"nb": 0, "avg": 0.0, "var": 0.0}
 
         self.bandwidth = PYMUMBLE_BANDWIDTH  # reset the outgoing bandwidth to it's default before connecting
         self.server_max_bandwidth = None
@@ -143,6 +152,7 @@ class Mumble(threading.Thread):
             self.init_connection()  # reset the connection-specific object members
 
             if self.connect() >= PYMUMBLE_CONN_STATE_FAILED:  # some error occurred, exit here
+                self.close_connection()
                 self.ready_lock.release()
                 if not self.reconnect or not self.parent_thread.is_alive():
                     raise ConnectionRejectedError("Connection error with the Mumble (murmur) Server")
@@ -154,6 +164,8 @@ class Mumble(threading.Thread):
                 self.loop()
             except socket.error:
                 self.connected = PYMUMBLE_CONN_STATE_NOT_CONNECTED
+            finally:
+                self.close_connection()
 
             if not self.reconnect or not self.parent_thread.is_alive():
                 self.callbacks(PYMUMBLE_CLBK_DISCONNECTED)
@@ -182,6 +194,16 @@ class Mumble(threading.Thread):
         try:
             self.control_socket.connect((self.host, self.port))
             self.control_socket.setblocking(False)
+            if self.udp_enabled:
+                try:
+                    self.media_socket = socket.socket(self.control_socket.family, socket.SOCK_DGRAM)
+                    self.media_socket.connect(self.control_socket.getpeername())
+                    self.media_socket.setblocking(False)
+                except OSError:
+                    if self.media_socket is not None:
+                        self.media_socket.close()
+                    self.media_socket = None
+                    self.Log.debug("UDP unavailable; using TCP", exc_info=True)
 
             # Perform the Mumble authentication
             version = mumble_pb2.Version()
@@ -227,6 +249,7 @@ class Mumble(threading.Thread):
 
         # loop as long as the connection and the parent thread are alive
         while self.connected not in (PYMUMBLE_CONN_STATE_NOT_CONNECTED, PYMUMBLE_CONN_STATE_FAILED) and self.parent_thread.is_alive() and not self.exit:
+            self.check_udp_timeout()
             if last_ping + PYMUMBLE_PING_DELAY <= time.time():  # when it is time, send the ping
                 self.ping()
                 last_ping = time.time()
@@ -238,13 +261,18 @@ class Mumble(threading.Thread):
                 if self.sound_output:
                     self.sound_output.send_audio()  # send outgoing audio if available
 
-            (rlist, wlist, xlist) = select.select([self.control_socket], [], [self.control_socket], self.loop_rate)  # wait for a socket activity
+            sockets = [self.control_socket]
+            if self.media_socket is not None:
+                sockets.append(self.media_socket)
+            (rlist, wlist, xlist) = select.select(sockets, [], [self.control_socket], self.loop_rate)
 
             if self.control_socket in rlist:  # something to be read on the control socket
                 self.read_control_messages()
             elif self.control_socket in xlist:  # socket was closed
                 self.control_socket.close()
                 self.connected = PYMUMBLE_CONN_STATE_NOT_CONNECTED
+            if self.media_socket in rlist:
+                self.read_media_messages()
 
     def ping(self):
         """Send the keepalive through available channels"""
@@ -253,6 +281,14 @@ class Mumble(threading.Thread):
         ping.tcp_ping_avg = self.ping_stats['avg']
         ping.tcp_ping_var = self.ping_stats['var']
         ping.tcp_packets = self.ping_stats['nb']
+        if self.crypt_state is not None:
+            ping.good = self.crypt_state.uiGood
+            ping.late = self.crypt_state.uiLate
+            ping.lost = max(0, self.crypt_state.uiLost)
+        ping.udp_packets = self.udp_ping_stats['nb']
+        ping.udp_ping_avg = self.udp_ping_stats['avg']
+        ping.udp_ping_var = self.udp_ping_stats['var']
+        self.send_udp_ping()
 
         self.Log.debug("sending: ping: %s", ping)
         self.send_message(PYMUMBLE_MSG_TYPES_PING, ping)
@@ -284,9 +320,124 @@ class Mumble(threading.Thread):
         while len(packet) > 0:
             self.Log.debug("sending message")
             sent = self.control_socket.send(packet)
-            if sent < 0:
+            if sent <= 0:
                 raise socket.error("Server socket error")
             packet = packet[sent:]
+
+    def set_udp_active(self, active):
+        if self.udp_active != active:
+            self.udp_active = active
+            if self.sound_output:
+                self.sound_output.set_bandwidth(self.bandwidth)
+
+    def check_udp_timeout(self):
+        if self.udp_last_received is not None and time.monotonic() - self.udp_last_received > 20:
+            self.set_udp_active(False)
+
+    def send_udp_packet(self, packet):
+        if self.media_socket is None or self.crypt_state is None:
+            return False
+        try:
+            encrypted = self.crypt_state.encrypt(packet)
+            return self.media_socket.send(encrypted) == len(encrypted)
+        except (OSError, EncryptFailedException):
+            self.set_udp_active(False)
+            return False
+
+    def send_udp_ping(self):
+        now = time.monotonic()
+        self.udp_pending_pings = {stamp: sent for stamp, sent in self.udp_pending_pings.items() if now - sent <= 20}
+        timestamp = int(now * 1000000)
+        packet = bytes((1,)) + MumbleUDP_pb2.Ping(timestamp=timestamp).SerializeToString()
+        if self.send_udp_packet(packet):
+            self.udp_pending_pings[timestamp] = now
+
+    def send_audio_packet(self, packet):
+        self.check_udp_timeout()
+        if self.udp_active and len(packet) <= 1020 and self.send_udp_packet(packet):
+            return
+        framed = struct.pack("!HL", PYMUMBLE_MSG_TYPES_UDPTUNNEL, len(packet)) + packet
+        while framed:
+            sent = self.control_socket.send(framed)
+            if sent <= 0:
+                raise socket.error("Server socket error")
+            framed = framed[sent:]
+
+    def read_media_messages(self):
+        try:
+            encrypted = self.media_socket.recv(1025)
+        except OSError:
+            self.set_udp_active(False)
+            return
+        if self.crypt_state is None or not 4 < len(encrypted) <= 1024:
+            return
+        try:
+            packet = self.crypt_state.decrypt(encrypted, len(encrypted) - 4)
+        except DecryptFailedException:
+            now = time.monotonic()
+            if now - max(self.udp_last_resync, self.udp_last_received or 0) > 5:
+                self.send_message(PYMUMBLE_MSG_TYPES_CRYPTSETUP, mumble_pb2.CryptSetup())
+                self.udp_last_resync = now
+            return
+        if packet[0] == 1:
+            ping = MumbleUDP_pb2.Ping()
+            try:
+                ping.ParseFromString(packet[1:])
+            except (DecodeError, IndexError, ValueError, TypeError):
+                return
+            timestamp = ping.timestamp
+            if not timestamp or ping.SerializeToString() != packet[1:]:
+                return
+            sent = self.udp_pending_pings.pop(timestamp, None)
+            if sent is None:
+                return
+            now = time.monotonic()
+            self.udp_last_received = now
+            elapsed = (now - sent) * 1000
+            stats = self.udp_ping_stats
+            count = stats['nb'] + 1
+            delta = elapsed - stats['avg']
+            stats['avg'] += delta / count
+            stats['var'] = ((count - 1) * stats['var'] + delta * (elapsed - stats['avg'])) / count
+            stats['nb'] = count
+            self.set_udp_active(True)
+        elif self.sound_output and packet[0] == 0:
+            try:
+                self.sound_received(packet)
+            except (IndexError, ValueError, TypeError, struct.error, tools.InvalidVarInt, InvalidFormatError):
+                self.Log.debug("Discarding malformed UDP audio", exc_info=True)
+
+    def crypt_setup(self, message):
+        if message.HasField('key'):
+            if not (len(message.key) == len(message.client_nonce) == len(message.server_nonce) == 16):
+                self.Log.warning("Ignoring invalid CryptSetup key or nonce lengths")
+                return
+            self.crypt_state = CryptStateOCB2()
+            self.crypt_state.set_key(message.key, message.client_nonce, message.server_nonce)
+            self.udp_pending_pings.clear()
+            self.udp_last_received = None
+            self.udp_last_resync = time.monotonic()
+            self.set_udp_active(False)
+        elif message.HasField('server_nonce'):
+            if self.crypt_state is None or len(message.server_nonce) != 16:
+                return
+            self.crypt_state.decrypt_iv = message.server_nonce
+            self.crypt_state.decrypt_history = bytearray(256)
+            self.udp_pending_pings.clear()
+            self.set_udp_active(False)
+        elif self.crypt_state is not None:
+            response = mumble_pb2.CryptSetup()
+            response.client_nonce = bytes(self.crypt_state.encrypt_iv)
+            self.send_message(PYMUMBLE_MSG_TYPES_CRYPTSETUP, response)
+        self.send_udp_ping()
+
+    def close_connection(self):
+        self.set_udp_active(False)
+        for connection in (self.media_socket, self.control_socket):
+            if connection is not None:
+                connection.close()
+        self.media_socket = None
+        self.control_socket = None
 
     def read_control_messages(self):
         """Read control messages coming from the server"""
@@ -294,6 +445,9 @@ class Mumble(threading.Thread):
 
         try:
             buffer = self.control_socket.recv(PYMUMBLE_READ_BUFFER_SIZE)
+            if not buffer:
+                self.connected = PYMUMBLE_CONN_STATE_NOT_CONNECTED
+                return
             self.receive_buffer += buffer
         except socket.error:
             pass
@@ -423,8 +577,7 @@ class Mumble(threading.Thread):
         elif type == PYMUMBLE_MSG_TYPES_CRYPTSETUP:
             mess = mumble_pb2.CryptSetup()
             mess.ParseFromString(message)
-            self.Log.debug("message: CryptSetup : %s", mess)
-            self.ping()
+            self.crypt_setup(mess)
 
         elif type == PYMUMBLE_MSG_TYPES_CONTEXTACTIONMODIFY:
             mess = mumble_pb2.ContextActionModify()
@@ -497,6 +650,9 @@ class Mumble(threading.Thread):
 
     def sound_received(self, message):
         """Manage a received sound message"""
+        if message and message[0] == 0:
+            self.sound_received_protobuf(message[1:])
+            return
         # from tools import tohex  # for debugging
 
         pos = 0
@@ -564,6 +720,31 @@ class Mumble(threading.Thread):
 
             pos += size  # go further in the packet, after the audio frame
         # TODO: get position info
+
+    def sound_received_protobuf(self, message):
+        audio = MumbleUDP_pb2.Audio()
+        try:
+            audio.ParseFromString(message)
+        except (DecodeError, IndexError, TypeError, ValueError):
+            return
+        if not audio.sender_session or not audio.opus_data:
+            return
+        if len(audio.positional_data) not in (0, 3):
+            return
+        try:
+            newsound = self.users[audio.sender_session].sound.add(
+                audio.opus_data,
+                audio.frame_number,
+                PYMUMBLE_AUDIO_TYPE_OPUS,
+                audio.context,
+            )
+            if newsound is None:
+                return
+            self.callbacks(PYMUMBLE_CLBK_SOUNDRECEIVED, self.users[audio.sender_session], newsound)
+        except CodecNotSupportedError as msg:
+            self.Log.debug(msg)
+        except KeyError:
+            pass
 
     def set_application_string(self, string):
         """Set the application name, that can be viewed by other clients on the server"""
@@ -799,4 +980,3 @@ class Mumble(threading.Thread):
     def stop(self):
         self.reconnect = None
         self.exit = True
-        self.control_socket.close()

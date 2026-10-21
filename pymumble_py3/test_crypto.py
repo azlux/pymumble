@@ -139,6 +139,7 @@ def test_authcrypt(rawkey, nonce):
         src = bytes((i + 1 for i in range(ll)))
 
         encrypted, enctag = ocb_encrypt(cs._aes, src, nonce)
+        assert len(encrypted) == len(src)
         decrypted, dectag = ocb_decrypt(cs._aes, encrypted, nonce, len(src))
 
         assert enctag == dectag

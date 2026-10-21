@@ -3,13 +3,13 @@
 from time import time
 import struct
 import threading
-import socket
+from . import opuscompat
 import opuslib
 
 from .constants import *
 from .errors import CodecNotSupportedError
-from .tools import VarInt
 from .messages import VoiceTarget
+from . import MumbleUDP_pb2
 
 
 class SoundOutput:
@@ -67,7 +67,7 @@ class SoundOutput:
                 self.sequence += int(self.audio_per_packet / PYMUMBLE_SEQUENCE_DURATION)
                 self.sequence_last_time = self.sequence_start_time + (self.sequence * PYMUMBLE_SEQUENCE_DURATION)
 
-            payload = bytearray()  # content of the whole packet, without tcptunnel header
+            encoded = b''
             audio_encoded = 0  # audio time already in the packet
 
             while len(self.pcm) > 0 and audio_encoded < self.audio_per_packet:  # more audio to be sent and packet not full
@@ -85,23 +85,15 @@ class SoundOutput:
 
                 audio_encoded += self.encoder_framesize
 
-                # create the audio frame header
-                if self.codec_type == PYMUMBLE_AUDIO_TYPE_OPUS:
-                    frameheader = VarInt(len(encoded)).encode()
-                else:
-                    frameheader = len(encoded)
-                    if audio_encoded < self.audio_per_packet and len(self.pcm) > 0:  # if not last frame for the packet, set the terminator bit
-                        frameheader += (1 << 7)
-                    frameheader = struct.pack('!B', frameheader)
-
-                payload += frameheader + encoded  # add the frame to the packet
-
-            header = self.codec_type << 5  # encapsulate in audio packet
-            sequence = VarInt(self.sequence).encode()
-
-            udppacket = struct.pack('!B', header | self.target) + sequence + payload
+            audio_message = MumbleUDP_pb2.Audio(
+                target=self.target,
+                frame_number=self.sequence,
+                opus_data=encoded,
+                is_terminator=not self.pcm,
+            )
             if self.mumble_object.positional:
-                udppacket += struct.pack("fff", self.mumble_object.positional[0], self.mumble_object.positional[1], self.mumble_object.positional[2])
+                audio_message.positional_data.extend(self.mumble_object.positional)
+            udppacket = bytes((0,)) + audio_message.SerializeToString()
 
             self.Log.debug("audio packet to send: sequence:{sequence}, type:{type}, length:{len}".format(
                 sequence=self.sequence,
@@ -109,13 +101,7 @@ class SoundOutput:
                 len=len(udppacket)
             ))
 
-            tcppacket = struct.pack("!HL", PYMUMBLE_MSG_TYPES_UDPTUNNEL, len(udppacket)) + udppacket  # encapsulate in tcp tunnel
-
-            while len(tcppacket) > 0:
-                sent = self.mumble_object.control_socket.send(tcppacket)
-                if sent < 0:
-                    raise socket.error("Server socket error")
-                tcppacket = tcppacket[sent:]
+            self.mumble_object.send_audio_packet(udppacket)
 
     def get_audio_per_packet(self):
         """return the configured length of a audio packet (in ms)"""

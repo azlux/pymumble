@@ -1,6 +1,6 @@
 from setuptools import setup, find_packages
 
-with open("pymumble_py3/constants.py") as f:
+with open("pymumble_py3/constants.py", encoding="utf-8") as f:
   tp = f.readline()
   version_from_constant = "0"
   while tp:
@@ -10,21 +10,21 @@ with open("pymumble_py3/constants.py") as f:
       tp = f.readline()
 
 
-with open("README.md", "r") as fh:
+with open("README.md", "r", encoding="utf-8") as fh:
     long_description = fh.read()
 
-with open("requirements.txt") as f:
+with open("requirements.txt", encoding="utf-8") as f:
     requirements = f.read().splitlines()
 
 setup(
-    name="pymumble",
-    version=version_from_constant,
-    author='Azlux',
-    author_email='github@azlux.fr',
+    name="pymumble-udp",
+    version="0.0.1",
+    author='hjdczy',
+    author_email='hjdczy@foxmail.com',
     description="Mumble library used for multiple uses like making mumble bot.",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url='https://github.com/azlux/pymumble',
+    url="https://github.com/JianyueLab-Org/pymumble_udp",
     license='GPLv3',
     packages=find_packages(),
     install_requires=requirements,

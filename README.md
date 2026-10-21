@@ -111,3 +111,6 @@ If needed, Pymumble can be used and ship with another (permissive) license like 
 This library is a fork of a fork of a fork (initial from https://github.com/Robert904/pymumble).
 But we will try to make `pymumble` better.
 So I consider this fork (the [@Azlux](https://github.com/azlux/pymumble) one) the current live fork of `pymumble`.
+
+## 该分支的更新
+该分支为适应cerulean aviation network 的使用而创建，主要为了增加mumble原生支持的udp传输功能，目前还未完成

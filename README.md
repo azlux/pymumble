@@ -25,6 +25,27 @@ See you in space, cowboy.
 ## Description
 This library acts as a mumble client, connecting to a murmur server, exchanging states and audio.
 
+### 可选接收抖动缓冲与 Opus PLC
+
+在 `set_receive_sound(True)` 后、`start()` 前调用 `set_receive_buffer(True)`。
+默认关闭，保留原有立即解码 API；启用后，编码包按每位用户独立缓存，
+`SOUNDRECEIVED` 改为由 Mumble 主循环在播放期限到达时触发，而不是收包时立即触发。
+无回调时仍可使用用户的 `sound.get_sound()` 取出就绪 PCM。
+
+这是无额外原生库的 Python 有界缓冲，不是 Speex 的等价实现。发话起始缓冲为 40–100 ms，
+根据到包时间波动在下一轮发话时调整；句中不变速。连续缺包最多调用 Opus PLC 80 ms 后淡出停止。
+支持 10 ms 整数倍、最高 120 ms 的 Opus 包；迟到、重复及超过 240 ms 窗口的包丢弃。
+当前完整停话标记支持针对 Mumble 1.5 protobuf 音频路径，旧格式没有停话元数据时依靠缺包上限停止。
+发送端不再把暂时空的实时 PCM 队列视为停话；空闲至少 40 ms（或两个包时长）后，
+向最后一包的目标发送一次独立停话标记，避免逐帧输入被拆成多轮发话。
+
+`SoundChunk.concealed` 表示本次 PCM 由 PLC 合成，转发器应避免再次发送；
+`SoundChunk.is_terminator` 表示本次播放结束。每位用户的 `sound.jitter.stats` 保存收到、迟到、
+重复、隐藏时间片和调度超时重置的计数；隐藏时间片单位为 10 ms。
+缓冲与解码随连接重建，调用 `sound.set_receive_sound(False)` 会清理该用户的待播数据。
+
+运行 `python -m unittest pymumble_py3.test_soundqueue -v` 可验证实际 Opus PLC 与可控时钟下的边界行为。
+
 [![Build Status](https://ci.azlux.fr/api/badges/azlux/pymumble/status.svg)](https://ci.azlux.fr/azlux/pymumble)
 
 The wiki/API explanation is [HERE](https://github.com/azlux/pymumble/blob/pymumble_py3/API.md).

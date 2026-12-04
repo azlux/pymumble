@@ -45,10 +45,20 @@ class SoundOutput:
         self.sequence_start_time = 0  # time of sequence 1
         self.sequence_last_time = 0  # time of the last emitted packet
         self.sequence = 0  # current sequence
+        self._pending_terminator = None
 
     def send_audio(self):
         """send the available audio to the server, taking care of the timing"""
-        if not self.encoder or len(self.pcm) == 0:  # no codec configured or no audio sent
+        if not self.encoder:
+            return ()
+        if not self.pcm:
+            if (self._pending_terminator is not None and
+                    time() - self.sequence_last_time >= max(0.04, 2 * self.audio_per_packet)):
+                sequence, target = self._pending_terminator
+                message = MumbleUDP_pb2.Audio(target=target, frame_number=sequence,
+                                              is_terminator=True)
+                self.mumble_object.send_audio_packet(bytes((0,)) + message.SerializeToString())
+                self._pending_terminator = None
             return ()
 
         samples = int(self.encoder_framesize * PYMUMBLE_SAMPLERATE * 2 * self.channels)  # number of samples in an encoder frame
@@ -89,7 +99,7 @@ class SoundOutput:
                 target=self.target,
                 frame_number=self.sequence,
                 opus_data=encoded,
-                is_terminator=not self.pcm,
+                is_terminator=False,
             )
             if self.mumble_object.positional:
                 audio_message.positional_data.extend(self.mumble_object.positional)
@@ -102,6 +112,9 @@ class SoundOutput:
             ))
 
             self.mumble_object.send_audio_packet(udppacket)
+            self._pending_terminator = (
+                self.sequence + int(round(audio_encoded / PYMUMBLE_SEQUENCE_DURATION)),
+                self.target)
 
     def get_audio_per_packet(self):
         """return the configured length of a audio packet (in ms)"""
@@ -159,6 +172,7 @@ class SoundOutput:
     def clear_buffer(self):
         self.lock.acquire()
         self.pcm = []
+        self._pending_terminator = None
         self.lock.release()
 
     def get_buffer_size(self):

@@ -96,6 +96,7 @@ class Mumble(threading.Thread):
             self.Log.debug("Working in MONO mode.")
 
         self.receive_sound = False  # set to True to treat incoming audio, otherwise it is simply ignored
+        self.receive_jitter_buffer = False
 
         self.loop_rate = PYMUMBLE_LOOP_RATE
 
@@ -273,6 +274,15 @@ class Mumble(threading.Thread):
                 self.connected = PYMUMBLE_CONN_STATE_NOT_CONNECTED
             if self.media_socket in rlist:
                 self.read_media_messages()
+            if self.receive_jitter_buffer:
+                self._play_received_audio()
+
+    def _play_received_audio(self):
+        now = time.monotonic()
+        for user in list(self.users.values()):
+            if user.sound is not None:
+                for chunk in user.sound.playout(now):
+                    self.callbacks(PYMUMBLE_CLBK_SOUNDRECEIVED, user, chunk)
 
     def ping(self):
         """Send the keepalive through available channels"""
@@ -727,7 +737,7 @@ class Mumble(threading.Thread):
             audio.ParseFromString(message)
         except (DecodeError, IndexError, TypeError, ValueError):
             return
-        if not audio.sender_session or not audio.opus_data:
+        if not audio.sender_session or not (audio.opus_data or audio.is_terminator):
             return
         if len(audio.positional_data) not in (0, 3):
             return
@@ -737,6 +747,7 @@ class Mumble(threading.Thread):
                 audio.frame_number,
                 PYMUMBLE_AUDIO_TYPE_OPUS,
                 audio.context,
+                is_terminator=audio.is_terminator,
             )
             if newsound is None:
                 return
@@ -775,6 +786,10 @@ class Mumble(threading.Thread):
             self.receive_sound = True
         else:
             self.receive_sound = False
+
+    def set_receive_buffer(self, enabled=True):
+        """在 start() 前开启接收包重排和 Opus PLC，默认保持立即解码。"""
+        self.receive_jitter_buffer = bool(enabled)
 
     def is_ready(self):
         """Wait for the connection to be fully completed.  To be used in the main thread"""

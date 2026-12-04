@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
 import time
+from array import array
+import math
 from threading import Lock
 from collections import deque
 
 from . import opuscompat
 import opuslib
+from opuslib.api.decoder import get_nb_samples
+
+from .jitterbuffer import JitterBuffer, Packet
 
 from .constants import *
 
@@ -22,6 +27,9 @@ class SoundQueue:
         self.start_time = None
 
         self.receive_sound = True
+        self.jitter = JitterBuffer()
+        self.buffered = getattr(mumble_object, 'receive_jitter_buffer', False) is True
+        self._fade_in = True
         
         self.lock = Lock()
         
@@ -37,10 +45,20 @@ class SoundQueue:
             self.receive_sound = True
         else:
             self.receive_sound = False
+            with self.lock:
+                self.jitter.clear()
+                self.queue.clear()
 
-    def add(self, audio, sequence, type, target):
+    def add(self, audio, sequence, type, target, is_terminator=False):
         """Add a new audio frame to the queue, after decoding"""
         if not self.receive_sound:
+            return None
+
+        if self.buffered:
+            self._buffer_packet(audio, sequence, type, target, is_terminator)
+            return None
+
+        if not audio:
             return None
         
         self.lock.acquire()
@@ -58,6 +76,7 @@ class SoundQueue:
                 calculated_time = self.start_time + (sequence - self.start_sequence) * PYMUMBLE_SEQUENCE_DURATION
 
             newsound = SoundChunk(pcm, sequence, len(pcm), calculated_time, type, target)
+            newsound.is_terminator = is_terminator
 
             if not self.mumble_object.callbacks.get_callback(PYMUMBLE_CLBK_SOUNDRECEIVED):
                 self.queue.appendleft(newsound)
@@ -78,6 +97,64 @@ class SoundQueue:
         except Exception as e:
             self.lock.release()
             self.mumble_object.Log.error("error while decoding audio. sequence:{seq}, type:{type}. {error}".format(seq=sequence, type=type, error=str(e)))
+
+    def _buffer_packet(self, audio, sequence, codec, target, terminator):
+        try:
+            with self.lock:
+                decoder = self.decoders[codec]
+                samples = get_nb_samples(decoder.decoder_state, audio, len(audio)) if audio else 0
+                if samples < 0 or samples > 5760 or samples % 480:
+                    return
+                if not samples and not terminator:
+                    return
+                self.jitter.put(Packet(audio, sequence, samples, target,
+                                       terminator, time.monotonic()))
+        except (KeyError, opuslib.OpusError, ValueError) as error:
+            self.mumble_object.Log.debug('Invalid buffered audio: %s', error)
+
+    def playout(self, now):
+        chunks = []
+        if not self.buffered or not self.receive_sound:
+            return chunks
+        with self.lock:
+            while True:
+                result = self.jitter.pop(now)
+                if result is None:
+                    break
+                packet, ending, concealed = result
+                decoder = self.decoders[PYMUMBLE_AUDIO_TYPE_OPUS]
+                if self.jitter.reset_decoder:
+                    decoder.reset_state()
+                    self.jitter.reset_decoder = False
+                    self._fade_in = True
+                if not packet.samples:
+                    continue
+                try:
+                    pcm = decoder.decode(packet.audio, packet.samples)
+                except opuslib.OpusError:
+                    pcm = decoder.decode(b'', packet.samples)
+                    concealed = True
+                if self._fade_in or ending:
+                    samples = array('h', pcm)
+                    count = min(480, len(samples))
+                    for index in range(count):
+                        gain = math.sin(index * math.pi / (2 * count))
+                        if self._fade_in:
+                            samples[index] = int(samples[index] * gain)
+                        if ending:
+                            offset = len(samples) - index - 1
+                            samples[offset] = int(samples[offset] * gain)
+                    pcm = samples.tobytes()
+                self._fade_in = False
+                chunk = SoundChunk(pcm, packet.sequence, len(pcm), now,
+                                   PYMUMBLE_AUDIO_TYPE_OPUS, packet.target,
+                                   timestamp=time.time() - max(0, now - packet.arrival))
+                chunk.is_terminator = ending
+                chunk.concealed = concealed
+                chunks.append(chunk)
+                if not self.mumble_object.callbacks.get_callback(PYMUMBLE_CLBK_SOUNDRECEIVED):
+                    self.queue.appendleft(chunk)
+        return chunks
 
     def is_sound(self):
         """Boolean to check if there is a sound frame in the queue"""
@@ -121,6 +198,8 @@ class SoundChunk:
         self.duration = float(size) / 2 / PYMUMBLE_SAMPLERATE  # duration in sec
         self.type = type  # type of the audio (codec)
         self.target = target  # target of the audio
+        self.is_terminator = False
+        self.concealed = False
         
     def extract_sound(self, duration):
         """Extract part of the chunk, leaving a valid chunk for the remaining part"""
